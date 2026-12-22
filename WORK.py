@@ -178,8 +178,17 @@ class StatementVerifier(gl.contract.Contract):
         final_verdict = str(data.get("final_verdict", orig_verdict)).upper()
         if final_verdict not in ("TRUE", "FALSE", "UNVERIFIED"):
             final_verdict = orig_verdict
+        if decision == "UPHELD":
+            final_verdict = orig_verdict
+        elif decision == "OVERTURNED":
+            if orig_verdict == "TRUE":
+                final_verdict = "FALSE"
+            elif orig_verdict == "FALSE":
+                final_verdict = "TRUE"
         conf = max(0, min(100, int(data.get("confidence", 50))))
-        note = str(data.get("adjudication_note", ""))[:1000]
+        note = str(data.get("adjudication_note", "")).strip()[:1000]
+        if not note:
+            note = f"Challenge {decision.lower()}; final verdict {final_verdict}."
 
         self.verdicts[statement_id] = final_verdict
         self.confidences[statement_id] = u256(conf)
@@ -187,20 +196,11 @@ class StatementVerifier(gl.contract.Contract):
         self.statuses[statement_id] = f"ADJUDICATED_{decision}"
         return self.statuses[statement_id]
 
-    @gl.public.write
-    def finalize_statement(self, statement_id: str) -> str:
-        assert statement_id in self.statements, "Statement not found"
-        assert gl.message.sender_address == self.owner, "Only owner can finalize"
-        status = self.statuses[statement_id]
-        assert status != "CHALLENGED", "Cannot finalize while CHALLENGED; adjudicate first"
-        self.statuses[statement_id] = "FINALIZED"
-        return "FINALIZED"
-
     @gl.public.view
     def get_statement(self, statement_id: str) -> str:
         assert statement_id in self.statements, "Statement not found"
         return json.dumps({
-            "id": statement_id,
+            "statement_id": statement_id,
             "statement": self.statements[statement_id],
             "domain": self.domains[statement_id],
             "evidence_urls": self.evidence_urls.get(statement_id, ""),
