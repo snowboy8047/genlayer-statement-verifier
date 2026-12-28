@@ -15,211 +15,208 @@ class StatementVerifier(gl.contract.Contract):
     verdicts: gl.storage.TreeMap[str, str]
     confidences: gl.storage.TreeMap[str, u256]
     rationales: gl.storage.TreeMap[str, str]
-    statuses: gl.storage.TreeMap[str, str]
     submitters: gl.storage.TreeMap[str, Address]
-    challengers: gl.storage.TreeMap[str, Address]
+    challengers: gl.storage.TreeMap[str, str]
     challenge_reasons: gl.storage.TreeMap[str, str]
-    challenge_evidence_urls: gl.storage.TreeMap[str, str]
-    adjudication_notes: gl.storage.TreeMap[str, str]
-    challenge_counts: gl.storage.TreeMap[str, u256]
+    challenge_outcomes: gl.storage.TreeMap[str, str]
+    statuses: gl.storage.TreeMap[str, str]
 
-    def __init__(self, initial_statement: str, initial_domain: str, initial_evidence_urls: str) -> None:
-        assert len(initial_statement.strip()) > 0, "Initial statement cannot be empty"
+    def __init__(self):
         self.owner = gl.message.sender_address
-        self.statements["0"] = initial_statement.strip()
-        self.domains["0"] = self._normalize_domain(initial_domain)
-        self.evidence_urls["0"] = initial_evidence_urls.strip()
-        self.evidence_summaries["0"] = "Initial seed statement"
-        self.verdicts["0"] = "UNVERIFIED"
-        self.confidences["0"] = u256(0)
-        self.rationales["0"] = "Seeded at contract deployment; call submit_statement to run live verification."
-        self.statuses["0"] = "PROVISIONAL"
-        self.submitters["0"] = gl.message.sender_address
-        self.challenge_counts["0"] = u256(0)
-        self.statement_count = u256(1)
+        self.statement_count = u256(0)
 
-    def _normalize_domain(self, domain: str) -> str:
-        d = domain.strip().lower()
-        if d in ("onchain", "scientific", "financial", "governance", "general"):
-            return d
-        return "general"
+    def _safe_json_loads(self, raw: str) -> dict:
+        text = raw.strip()
+        if "```json" in text:
+            text = text.split("```json", 1)[1].split("```", 1)[0].strip()
+        elif "```" in text:
+            text = text.split("```", 1)[1].split("```", 1)[0].strip()
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end != -1 and end >= start:
+            text = text[start:end + 1]
+        return json.loads(text)
 
-    def _domain_rubric(self, domain: str) -> str:
-        rubrics = {
-            "onchain": "Verify against on-chain state, block explorer records, smart contract specs, or official protocol docs. Reject hearsay.",
-            "scientific": "Verify against peer-reviewed studies, DOIs, empirical datasets, or institutional research publications.",
-            "financial": "Verify against audited financial filings, regulatory disclosures, or authoritative market data.",
-            "governance": "Verify against official governance proposals, quorum/vote tallies, and published DAO/protocol specs.",
-            "general": "Verify against primary authoritative sources and corroborating factual records.",
-        }
-        return rubrics.get(domain, rubrics["general"])
-
-    def _fetch_evidence(self, urls_csv: str) -> str:
-        urls = [u.strip() for u in urls_csv.split(",") if u.strip().startswith(("http://", "https://"))]
-        if not urls:
-            return "No external evidence URLs provided."
-        chunks = []
-        for url in urls[:3]:
-            try:
-                content = gl.nondet.web.render(url, mode="text")
-                snippet = content[:1500].replace("\n", " ").strip()
-                chunks.append(f"[FETCHED {url}]: {snippet}")
-            except Exception as e:
-                chunks.append(f"[FETCH_FAILED {url}]: {str(e)}")
-        return "\n".join(chunks)
-
-    def _parse_json(self, raw: str) -> dict:
-        cleaned = raw.strip().replace("```json", "").replace("```", "").strip()
-        return json.loads(cleaned)
-
-    @gl.public.write
-    def submit_statement(self, statement: str, domain: str, evidence_urls: str) -> str:
-        stmt = statement.strip()
-        assert len(stmt) > 0, "Statement cannot be empty"
-        dom = self._normalize_domain(domain)
-        urls = evidence_urls.strip()
-        rubric = self._domain_rubric(dom)
-
-        def evaluate() -> str:
-            fetched = self._fetch_evidence(urls)
-            prompt = (
-                f"You are a domain-specific fact adjudicator.\n"
-                f"Domain: {dom}\nDomain Rubric: {rubric}\n"
-                f"Statement: {stmt}\n"
-                f"Live Fetched Evidence:\n{fetched}\n\n"
-                f"Return ONLY valid JSON with keys: "
-                f'"verdict" ("TRUE", "FALSE", or "UNVERIFIED"), '
-                f'"confidence" (integer 0-100), '
-                f'"evidence_summary" (concise summary of what the fetched evidence showed), '
-                f'"rationale" (clear reasoning tied to the domain rubric).'
-            )
-            return gl.nondet.exec_prompt(prompt)
-
-        raw = gl.eq_principle.prompt_comparative(
-            evaluate,
-            "Verdicts must match exactly; confidence within 15 points; evidence summary and rationale must agree on key facts.",
-        )
-        data = self._parse_json(raw)
+    def _parse_verdict_payload(self, raw: str) -> dict:
+        data = self._safe_json_loads(raw)
         verdict = str(data.get("verdict", "UNVERIFIED")).upper()
         if verdict not in ("TRUE", "FALSE", "UNVERIFIED"):
             verdict = "UNVERIFIED"
-        conf = max(0, min(100, int(data.get("confidence", 50))))
+        try:
+            confidence = int(data.get("confidence", 0))
+        except Exception:
+            confidence = 0
+        if confidence < 0:
+            confidence = 0
+        if confidence > 100:
+            confidence = 100
+        rationale = str(data.get("rationale", "No rationale provided.")).strip()
+        if not rationale:
+            rationale = "No rationale provided."
+        return {"verdict": verdict, "confidence": confidence, "rationale": rationale}
 
-        sid = str(self.statement_count)
+    @gl.public.write
+    def submit_and_verify_statement(self, statement: str, domain: str, evidence_url: str) -> str:
+        stmt = statement.strip()
+        dom = domain.strip()
+        url = evidence_url.strip()
+        if not stmt:
+            raise ValueError("Statement cannot be empty.")
+        if not dom:
+            raise ValueError("Domain cannot be empty.")
+        if not (url.startswith("http://") or url.startswith("https://")):
+            raise ValueError("Evidence URL must start with http:// or https://.")
+
+        self.statement_count = u256(int(self.statement_count) + 1)
+        sid = str(int(self.statement_count))
+
         self.statements[sid] = stmt
         self.domains[sid] = dom
-        self.evidence_urls[sid] = urls
-        self.evidence_summaries[sid] = str(data.get("evidence_summary", ""))[:500]
-        self.verdicts[sid] = verdict
-        self.confidences[sid] = u256(conf)
-        self.rationales[sid] = str(data.get("rationale", ""))[:1000]
-        self.statuses[sid] = "PROVISIONAL"
+        self.evidence_urls[sid] = url
         self.submitters[sid] = gl.message.sender_address
-        self.challenge_counts[sid] = u256(0)
-        self.statement_count = u256(int(self.statement_count) + 1)
-        return sid
+        self.challengers[sid] = ""
+        self.challenge_reasons[sid] = ""
+        self.challenge_outcomes[sid] = ""
 
-    @gl.public.write
-    def challenge_statement(self, statement_id: str, challenge_reason: str, counter_evidence_urls: str) -> None:
-        assert statement_id in self.statements, "Statement not found"
-        status = self.statuses[statement_id]
-        assert status in ("PROVISIONAL", "ADJUDICATED_UPHELD", "ADJUDICATED_OVERTURNED", "ADJUDICATED_NEEDS_REVIEW"), (
-            f"Cannot challenge statement in status {status}"
-        )
-        reason = challenge_reason.strip()
-        assert len(reason) > 0, "Challenge reason cannot be empty"
-        self.challengers[statement_id] = gl.message.sender_address
-        self.challenge_reasons[statement_id] = reason
-        self.challenge_evidence_urls[statement_id] = counter_evidence_urls.strip()
-        self.challenge_counts[statement_id] = u256(int(self.challenge_counts.get(statement_id, u256(0))) + 1)
-        self.statuses[statement_id] = "CHALLENGED"
-
-    @gl.public.write
-    def adjudicate_challenge(self, statement_id: str) -> str:
-        assert statement_id in self.statements, "Statement not found"
-        assert self.statuses[statement_id] == "CHALLENGED", "Statement must be in CHALLENGED status"
-
-        stmt = self.statements[statement_id]
-        dom = self.domains[statement_id]
-        rubric = self._domain_rubric(dom)
-        orig_verdict = self.verdicts[statement_id]
-        orig_rationale = self.rationales[statement_id]
-        orig_evidence = self.evidence_summaries.get(statement_id, "")
-        reason = self.challenge_reasons[statement_id]
-        counter_urls = self.challenge_evidence_urls.get(statement_id, "")
-
-        def adjudicate() -> str:
-            counter_fetched = self._fetch_evidence(counter_urls)
+        def fetch_and_evaluate() -> str:
+            page_text = gl.nondet.web.render(url, mode="text")
             prompt = (
-                f"You are an appellate adjudicator resolving a formal challenge.\n"
-                f"Domain: {dom}\nDomain Rubric: {rubric}\n"
+                "You are an objective fact-checking verifier.\n"
+                f"Domain: {dom}\n"
                 f"Statement: {stmt}\n"
-                f"Original Verdict: {orig_verdict}\n"
-                f"Original Evidence Summary: {orig_evidence}\n"
-                f"Original Rationale: {orig_rationale}\n"
-                f"Challenge Reason: {reason}\n"
-                f"Live Counter-Evidence:\n{counter_fetched}\n\n"
-                f"Weigh the original evidence against the counter-evidence and return ONLY valid JSON with keys: "
-                f'"decision" ("UPHELD", "OVERTURNED", or "NEEDS_REVIEW"), '
-                f'"final_verdict" ("TRUE", "FALSE", or "UNVERIFIED"), '
-                f'"confidence" (integer 0-100), '
-                f'"adjudication_note" (comparative explanation of why original verdict was upheld or overturned).'
+                f"Evidence URL: {url}\n"
+                f"Retrieved Evidence:\n{page_text[:6000]}\n\n"
+                "Evaluate whether the retrieved evidence supports, contradicts, or is insufficient "
+                "to verify the statement.\n"
+                "Respond ONLY with valid JSON matching this schema:\n"
+                '{"verdict": "TRUE" | "FALSE" | "UNVERIFIED", "confidence": 0-100, "rationale": "concise explanation"}'
             )
             return gl.nondet.exec_prompt(prompt)
 
-        raw = gl.eq_principle.prompt_comparative(
-            adjudicate,
-            "Adjudication decision and final_verdict must match; confidence within 15 points; adjudication_note must agree.",
-        )
-        data = self._parse_json(raw)
-        decision = str(data.get("decision", "NEEDS_REVIEW")).upper()
-        if decision not in ("UPHELD", "OVERTURNED", "NEEDS_REVIEW"):
-            decision = "NEEDS_REVIEW"
+        raw = gl.eq_principle.strict_eq(fetch_and_evaluate)
+        parsed = self._parse_verdict_payload(raw)
+        self.evidence_summaries[sid] = "Fetched from " + url
+        self.verdicts[sid] = parsed["verdict"]
+        self.confidences[sid] = u256(parsed["confidence"])
+        self.rationales[sid] = parsed["rationale"]
+        self.statuses[sid] = "VERIFIED"
+
+        return json.dumps({
+            "statement_id": sid,
+            "verdict": parsed["verdict"],
+            "confidence": parsed["confidence"],
+            "rationale": parsed["rationale"],
+            "status": "VERIFIED",
+        })
+
+    @gl.public.write
+    def challenge_statement(self, statement_id: str, reason: str, counter_evidence_url: str) -> str:
+        sid = statement_id.strip()
+        rsn = reason.strip()
+        curl = counter_evidence_url.strip()
+        if sid not in self.statements:
+            raise ValueError("Statement ID not found.")
+        if self.statuses[sid] != "VERIFIED":
+            raise ValueError("Only VERIFIED statements can be challenged.")
+        if not rsn:
+            raise ValueError("Challenge reason cannot be empty.")
+        if not (curl.startswith("http://") or curl.startswith("https://")):
+            raise ValueError("Counter-evidence URL must start with http:// or https://.")
+
+        self.challengers[sid] = str(gl.message.sender_address)
+        self.challenge_reasons[sid] = rsn
+        self.statuses[sid] = "CHALLENGED"
+
+        stmt = self.statements[sid]
+        dom = self.domains[sid]
+        orig_url = self.evidence_urls[sid]
+        orig_verdict = self.verdicts[sid]
+        orig_rationale = self.rationales[sid]
+
+        def adjudicate_challenge() -> str:
+            orig_text = gl.nondet.web.render(orig_url, mode="text")
+            counter_text = gl.nondet.web.render(curl, mode="text")
+            prompt = (
+                "You are an appellate fact-checking adjudicator.\n"
+                f"Domain: {dom}\n"
+                f"Statement: {stmt}\n"
+                f"Original Verdict: {orig_verdict}\n"
+                f"Original Rationale: {orig_rationale}\n"
+                f"Original Evidence URL: {orig_url}\n"
+                f"Original Evidence:\n{orig_text[:3500]}\n\n"
+                f"Challenge Reason: {rsn}\n"
+                f"Counter-Evidence URL: {curl}\n"
+                f"Counter-Evidence:\n{counter_text[:3500]}\n\n"
+                "Decide whether the original verdict is UPHELD or OVERTURNED.\n"
+                "Respond ONLY with valid JSON matching this schema:\n"
+                '{"decision": "UPHELD" | "OVERTURNED", "final_verdict": "TRUE" | "FALSE" | "UNVERIFIED", "confidence": 0-100, "rationale": "concise explanation"}'
+            )
+            return gl.nondet.exec_prompt(prompt)
+
+        raw = gl.eq_principle.strict_eq(adjudicate_challenge)
+        data = self._safe_json_loads(raw)
+        decision = str(data.get("decision", "UPHELD")).upper()
+        if decision not in ("UPHELD", "OVERTURNED"):
+            decision = "UPHELD"
         final_verdict = str(data.get("final_verdict", orig_verdict)).upper()
         if final_verdict not in ("TRUE", "FALSE", "UNVERIFIED"):
             final_verdict = orig_verdict
         if decision == "UPHELD":
             final_verdict = orig_verdict
         elif decision == "OVERTURNED":
-            if orig_verdict == "TRUE":
-                final_verdict = "FALSE"
-            elif orig_verdict == "FALSE":
-                final_verdict = "TRUE"
-        conf = max(0, min(100, int(data.get("confidence", 50))))
-        note = str(data.get("adjudication_note", "")).strip()[:1000]
-        if not note:
-            note = f"Challenge {decision.lower()}; final verdict {final_verdict}."
+            if final_verdict == orig_verdict:
+                if orig_verdict == "TRUE":
+                    final_verdict = "FALSE"
+                elif orig_verdict == "FALSE":
+                    final_verdict = "TRUE"
 
-        self.verdicts[statement_id] = final_verdict
-        self.confidences[statement_id] = u256(conf)
-        self.adjudication_notes[statement_id] = note
-        self.statuses[statement_id] = f"ADJUDICATED_{decision}"
-        return self.statuses[statement_id]
+        try:
+            confidence = int(data.get("confidence", int(self.confidences[sid])))
+        except Exception:
+            confidence = int(self.confidences[sid])
+        if confidence < 0:
+            confidence = 0
+        if confidence > 100:
+            confidence = 100
+        rationale = str(data.get("rationale", orig_rationale)).strip()
+        if not rationale:
+            rationale = orig_rationale
 
-    @gl.public.view
-    def get_statement(self, statement_id: str) -> str:
-        assert statement_id in self.statements, "Statement not found"
+        self.verdicts[sid] = final_verdict
+        self.confidences[sid] = u256(confidence)
+        self.rationales[sid] = rationale
+        self.challenge_outcomes[sid] = decision
+        self.statuses[sid] = "FINALIZED"
+
         return json.dumps({
-            "statement_id": statement_id,
-            "statement": self.statements[statement_id],
-            "domain": self.domains[statement_id],
-            "evidence_urls": self.evidence_urls.get(statement_id, ""),
-            "evidence_summary": self.evidence_summaries.get(statement_id, ""),
-            "verdict": self.verdicts[statement_id],
-            "confidence": int(self.confidences[statement_id]),
-            "rationale": self.rationales[statement_id],
-            "status": self.statuses[statement_id],
-            "challenge_count": int(self.challenge_counts.get(statement_id, u256(0))),
-            "challenge_reason": self.challenge_reasons.get(statement_id, ""),
-            "challenge_evidence_urls": self.challenge_evidence_urls.get(statement_id, ""),
-            "adjudication_note": self.adjudication_notes.get(statement_id, ""),
+            "statement_id": sid,
+            "decision": decision,
+            "final_verdict": final_verdict,
+            "confidence": confidence,
+            "rationale": rationale,
+            "status": "FINALIZED",
         })
 
     @gl.public.view
-    def get_statement_count(self) -> u256:
-        return self.statement_count
+    def get_statement(self, statement_id: str) -> str:
+        sid = statement_id.strip()
+        if sid not in self.statements:
+            raise ValueError("Statement ID not found.")
+        return json.dumps({
+            "statement_id": sid,
+            "statement": self.statements[sid],
+            "domain": self.domains[sid],
+            "evidence_url": self.evidence_urls[sid],
+            "verdict": self.verdicts[sid],
+            "confidence": int(self.confidences[sid]),
+            "rationale": self.rationales[sid],
+            "submitter": str(self.submitters[sid]),
+            "challenger": self.challengers[sid],
+            "challenge_reason": self.challenge_reasons[sid],
+            "challenge_outcome": self.challenge_outcomes[sid],
+            "status": self.statuses[sid],
+        })
 
     @gl.public.view
-    def get_status(self, statement_id: str) -> str:
-        assert statement_id in self.statements, "Statement not found"
-        return self.statuses[statement_id]
+    def get_statement_count(self) -> int:
+        return int(self.statement_count)
